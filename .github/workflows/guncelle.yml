@@ -26,7 +26,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Çalıştır
         env:
+          RAPIDAPI_KEY: ${{ secrets.RAPIDAPI_KEY }}
           TAVILY_KEY: ${{ secrets.TAVILY_KEY }}
+          RAPID_BUTCE: ${{ vars.RAPID_BUTCE || '500' }}
           MOD: "${{ github.event.inputs.mod || (github.event.schedule == '0 3 1 * *' && 'kesif' || 'guncelle') }}"
         run: |
           cat > guncelle.py <<'PYEOF'
@@ -37,7 +39,10 @@ jobs:
             python guncelle.py          sırası gelen sayfaları günceller   -> data.json, durum.json
             python guncelle.py kesif    yeni sayfa adayı arar              -> adaylar.txt, adaylar.json
 
-          Gerekli: TAVILY_KEY (GitHub > Settings > Secrets and variables > Actions). Ek kütüphane yok.
+          Gerekli (GitHub > Settings > Secrets and variables > Actions):
+            RAPIDAPI_KEY  kesin takipçi + etkileşim + izlenme verisi (Instagram Statistics API)
+            TAVILY_KEY    yedek kaynak ve keşif için (isteğe bağlı)
+          Ek kütüphane yok.
           """
           import json, os, re, sys, time
           import urllib.error, urllib.parse, urllib.request
@@ -49,6 +54,8 @@ jobs:
           PAY_DK = 20                 # GitHub zamanlayıcısı birkaç dakika kayabilir; bu kadar erken de olsa sıra sayılır
           SESSIZ_GUN = 7              # 3 kez üst üste bulunamayan sayfa haftada bire düşer (bütçeyi yemesin)
           BUTCE = int(os.environ.get("BUTCE", "950"))   # ayda en fazla arama sayısı (Tavily ücretsiz kota: 1000)
+          RAPID_BUTCE = int(os.environ.get("RAPID_BUTCE", "500"))   # ayda en fazla RapidAPI isteği (planındaki kotaya göre değiştir)
+          RAPID_HOST = "instagram-statistics-api.p.rapidapi.com"
 
           # ─── SAYFA LİSTESİ ──────────────────────────────────────────────────────────
           # P("kullanıcıadı", "Görünen ad", takipçi, plan="standart" | "premium", elle=False, plus=False, year=2019, photo="https://...")
@@ -60,7 +67,7 @@ jobs:
           def P(kadi, ad, takipci, plan="standart", elle=False, plus=False, **ek):
               d = {"handle": kadi, "name": ad, "followers": takipci, "plan": plan, "elle": elle, "plus": plus,
                    "photo": "", "monthlyViews": None, "engagement": None, "year": None, "posts30": 0,
-                   "yearViews": None, "yearEng": None, "yearPosts": 0}
+                   "yearViews": None, "yearEng": None, "yearPosts": 0, "api": None, "gecmis": {}}
               d.update(ek)
               return d
 
@@ -75,6 +82,7 @@ jobs:
               P("hava_bilim", "Hava Bilim", 134000),
               P("hava_durumu_mehmet_yildiz", "Mehmet Yıldız", 133000),
               P("havacity", "HavaCity", 119000),
+              P("havacitrr", "HavaCitrr", 41700),
               P("meteoroloji_ins", "Meteoroloji Genel Müdürlüğü", 118000, elle=True),
               P("hava_nin_modu", "Hava Durumu", 111000),
               P("izmirhavadurmu", "İzmir Hava Durumu", 84000),
@@ -152,6 +160,122 @@ jobs:
               with open(yol, "w", encoding="utf-8") as f:
                   json.dump(veri, f, ensure_ascii=False, indent=1)
                   f.write("\n")
+
+          # ─── RAPIDAPI (kesin sayılar + ayrıntılı istatistik) ────────────────────────
+          def sayi(v):
+              """'12,5K' / '1.2M' / 12345 / '12 345' gibi değerleri sayıya çevirir; olmazsa None."""
+              if isinstance(v, bool) or v is None:
+                  return None
+              if isinstance(v, (int, float)):
+                  return float(v)
+              m = re.match(r"^\s*([\d.,\s]+)\s*([kKmMbB]?)\s*%?\s*$", str(v))
+              if not m:
+                  return None
+              ham = m.group(1).replace(" ", "")
+              ham = ham.replace(",", ".") if ham.count(",") == 1 and "." not in ham else ham.replace(",", "")
+              try:
+                  x = float(ham)
+              except ValueError:
+                  return None
+              return x * {"": 1, "k": 1e3, "m": 1e6, "b": 1e9}[m.group(2).lower()]
+
+          def bul(obj, adlar, derin=0):
+              """Yanıtın içinde (iç içe de olsa) verilen anahtar adlarından ilkini bulur; ad sırası önceliktir."""
+              if derin > 6:
+                  return None
+              adlar_k = [a.lower() for a in adlar]
+              if isinstance(obj, dict):
+                  kucuk = {str(k).lower(): v for k, v in obj.items()}
+                  for a in adlar_k:
+                      if a in kucuk and kucuk[a] not in (None, "", [], {}):
+                          return kucuk[a]
+                  for v in obj.values():
+                      r = bul(v, adlar, derin + 1)
+                      if r is not None:
+                          return r
+              elif isinstance(obj, list):
+                  for v in obj[:5]:
+                      r = bul(v, adlar, derin + 1)
+                      if r is not None:
+                          return r
+              return None
+
+          def liste_ozet(v, n=5):
+              """Ülke/yaş/cinsiyet gibi dağılımları [{ad, oran}] biçimine, en büyük n kayıtla indirger."""
+              out = []
+              if isinstance(v, dict):
+                  v = [{"name": k, "value": x} for k, x in v.items()]
+              if not isinstance(v, list):
+                  return out
+              for x in v:
+                  if isinstance(x, dict):
+                      ad = x.get("name") or x.get("label") or x.get("country") or x.get("city") or x.get("code") or x.get("title")
+                      oran = sayi(x.get("value") if x.get("value") is not None else x.get("percent", x.get("share", x.get("weight"))))
+                  else:
+                      continue
+                  if ad is not None and oran is not None:
+                      out.append({"ad": str(ad)[:40], "oran": round(oran * (100 if 0 < oran <= 1 else 1), 1)})
+              out.sort(key=lambda z: -z["oran"])
+              return out[:n]
+
+          class RapidKota(Exception):
+              pass
+
+          def rapid(kadi):
+              """Bir profil için RapidAPI'den yanıt döndürür (dict) ya da None."""
+              anahtar = os.environ.get("RAPIDAPI_KEY", "")
+              url = "https://%s/community?url=%s" % (RAPID_HOST, urllib.parse.quote("https://www.instagram.com/%s/" % kadi, safe=""))
+              istek = urllib.request.Request(url, headers={"x-rapidapi-key": anahtar, "x-rapidapi-host": RAPID_HOST})
+              for deneme in (1, 2):
+                  try:
+                      with urllib.request.urlopen(istek, timeout=40) as r:
+                          return json.loads(r.read().decode("utf-8"))
+                  except urllib.error.HTTPError as e:
+                      if e.code == 429 or e.code == 402:
+                          raise RapidKota("RapidAPI kotası doldu (HTTP %d); kalan sayfalar sonraki çalıştırmaya kaldı." % e.code)
+                      if e.code in (401, 403):
+                          sys.exit("RapidAPI anahtarı reddedildi (HTTP %d). Secret'ı ve API aboneliğini kontrol et." % e.code)
+                      if e.code == 404:
+                          return None
+                      if deneme == 2:
+                          raise
+                  except (urllib.error.URLError, TimeoutError):
+                      if deneme == 2:
+                          raise
+                  time.sleep(2)
+
+          def rapid_cozumle(j):
+              """Yanıttan sadeleştirilmiş istatistik çıkarır. Alan adları farklı gelirse birkaç eş anlamlıyı dener."""
+              if not isinstance(j, dict):
+                  return None
+              veri = j.get("data", j)
+              f = sayi(bul(veri, ["usersCount", "followersCount", "followers", "followers_count", "subscribers"]))
+              if not f or f < 1:
+                  return None
+              er = sayi(bul(veri, ["avgER", "engagementRate", "er", "avg_er"]))
+              if er is not None and er <= 1:   # 0,024 biçiminde gelirse yüzdeye çevir
+                  er *= 100
+              o = {
+                  "followers": int(round(f)),
+                  "er": round(er, 2) if er is not None else None,
+                  "interactions": sayi(bul(veri, ["avgInteractions", "avgInteractionsCount", "interactions"])),
+                  "likes": sayi(bul(veri, ["avgLikes", "likesAvg", "avg_likes"])),
+                  "comments": sayi(bul(veri, ["avgComments", "commentsAvg", "avg_comments"])),
+                  "views": sayi(bul(veri, ["avgViews", "avgVideoViews", "viewsAvg", "avgReelsPlays", "avg_views"])),
+                  "posts": sayi(bul(veri, ["postsCount", "mediaCount", "posts", "media_count"])),
+                  "following": sayi(bul(veri, ["followingCount", "following", "followsCount"])),
+                  "kalite": sayi(bul(veri, ["qualityScore", "quality_score", "qualityScoreRaw"])),
+                  "dogrulanmis": bul(veri, ["verified", "isVerified", "is_verified"]),
+                  "bio": (str(bul(veri, ["description", "biography", "bio"]) or "")[:240]) or None,
+                  "ulkeler": liste_ozet(bul(veri, ["membersCountries", "countries", "audienceCountries"])),
+                  "sehirler": liste_ozet(bul(veri, ["membersCities", "cities", "audienceCities"])),
+                  "yaslar": liste_ozet(bul(veri, ["membersAges", "ages", "ageGroups", "audienceAges"])),
+                  "cinsiyet": liste_ozet(bul(veri, ["membersGender", "genders", "gender", "audienceGenders"])),
+              }
+              for k in ("interactions", "likes", "comments", "views", "posts", "following", "kalite"):
+                  if o[k] is not None:
+                      o[k] = round(o[k], 1) if k in ("kalite",) else int(round(o[k]))
+              return {k: v for k, v in o.items() if v not in (None, [], "")}
 
           # ─── ARAMA (Tavily) ─────────────────────────────────────────────────────────
           class Kota(Exception):
@@ -242,7 +366,7 @@ jobs:
                       d["followers"] = e["followers"]
                       d["plus"] = e.get("plus", s["plus"])
                   d["imza"] = imza
-                  for a in ("guncellendi", "deneme", "hata"):
+                  for a in ("guncellendi", "deneme", "hata", "api", "gecmis"):
                       if a in e:
                           d[a] = e[a]
                   liste.append(d)
@@ -252,51 +376,98 @@ jobs:
               d = oku("durum.json", {})
               ay = t.strftime("%Y-%m")
               if d.get("ay") != ay:
-                  d = {"ay": ay, "sorgu": 0}
+                  d = {"ay": ay, "sorgu": 0, "rapid": 0}
+              d.setdefault("rapid", 0)
               d["butce"] = BUTCE
+              d["rapid_butce"] = RAPID_BUTCE
               return d
+
+          def gecmise_yaz(d, t):
+              """Her ayın son bilinen değerini saklar (büyüme ve yıllık favori hesabı için)."""
+              a = d.get("api") or {}
+              d.setdefault("gecmis", {})[t.strftime("%Y-%m")] = {k: v for k, v in (
+                  ("f", d["followers"]), ("er", a.get("er")), ("v", a.get("views")), ("i", a.get("interactions"))) if v is not None}
+              for eski in sorted(d["gecmis"])[:-24]:      # en fazla 24 ay
+                  del d["gecmis"][eski]
 
           def guncelle():
               t = simdi()
               eski = {x["handle"].lower(): x for x in oku("data.json", []) if isinstance(x, dict) and x.get("handle")}
               liste = birlestir(eski)
               durum = ay_durumu(t)
-              sira = [d for d in liste if not d["elle"] and sirasi_geldi(d, t)]
+              rkey = bool(os.environ.get("RAPIDAPI_KEY"))
+              tkey = bool(os.environ.get("TAVILY_KEY"))
+              if not rkey and not tkey:
+                  sys.exit("RAPIDAPI_KEY ya da TAVILY_KEY tanımlı değil.")
+              # RapidAPI varsa elle kilitli sayfalar da kesin veriyle güncellenir (Tavily'ye elle sayfalar hiç sorulmaz)
+              sira = [d for d in liste if (rkey or not d["elle"]) and sirasi_geldi(d, t)]
               sira.sort(key=lambda d: (d["plan"] != "premium", d.get("deneme") or ""))   # önce premium, sonra en eski
-              print("Sırası gelen: %d sayfa • bu ay kullanılan: %d/%d" % (len(sira), durum["sorgu"], BUTCE))
+              print("Sırası gelen: %d sayfa • RapidAPI: %d/%d • Tavily: %d/%d" % (
+                  len(sira), durum["rapid"], RAPID_BUTCE, durum["sorgu"], BUTCE))
               guncel = 0
+              rapid_acik = rkey
               try:
                   for d in sira:
-                      if durum["sorgu"] >= BUTCE:
-                          print("Aylık arama bütçesi doldu; kalan sayfalar sonraki çalıştırmaya/aya kaldı.")
+                      n = None
+                      kaynak = ""
+                      ozet = None
+                      denendi = False
+                      if rapid_acik and durum["rapid"] < RAPID_BUTCE:
+                          try:
+                              j = rapid(d["handle"])
+                              durum["rapid"] += 1
+                              denendi = True
+                              if j is not None and not os.path.exists("ornek_yanit.json"):
+                                  yaz("ornek_yanit.json", {"sayfa": d["handle"], "yanit": j})   # alan adlarını kontrol edebilmek için ilk yanıt saklanır
+                              ozet = rapid_cozumle(j)
+                              if ozet:
+                                  n, kaynak = ozet["followers"], "rapid"
+                              else:
+                                  print("· %-28s RapidAPI'den sayı alınamadı" % d["handle"])
+                          except RapidKota as e:
+                              print(e)
+                              rapid_acik = False
+                          except (urllib.error.URLError, TimeoutError, ValueError) as e:
+                              print("✗ %-28s RapidAPI bağlantı hatası: %s" % (d["handle"], e))
+                      if n is None and tkey and not d["elle"] and durum["sorgu"] < BUTCE:
+                          try:
+                              n = ara(d)
+                              durum["sorgu"] += 1
+                              denendi = True
+                              kaynak = "arama" if n is not None else ""
+                          except Kota as e:
+                              print(e)
+                              tkey = False
+                          except (urllib.error.URLError, TimeoutError, ValueError) as e:
+                              print("✗ %-28s arama bağlantı hatası: %s" % (d["handle"], e))
+                      if not rapid_acik and not tkey:
+                          print("Kullanılabilir kaynak kalmadı; kalan sayfalar sonraki çalıştırmaya kaldı.")
                           break
-                      try:
-                          n = ara(d)
-                      except Kota as e:
-                          print(e)
-                          break
-                      except (urllib.error.URLError, TimeoutError, ValueError) as e:
-                          print("✗ %-28s bağlantı hatası: %s" % (d["handle"], e))
+                      if not denendi:
                           continue
-                      durum["sorgu"] += 1
                       d["deneme"] = iso(t)
                       if n is None:
                           d["hata"] = d.get("hata", 0) + 1
-                          print("✗ %-28s sonuçta takipçi sayısı yok" % d["handle"])
+                          print("✗ %-28s sayı bulunamadı" % d["handle"])
                       elif not makul(d["followers"], n):
                           d["hata"] = 0
                           print("! %-28s %s reddedildi (eski sayı %s)" % (d["handle"], n, d["followers"]))
                       else:
                           d["hata"] = 0
                           d["followers"], d["plus"], d["guncellendi"] = n, False, iso(t)
+                          if kaynak == "rapid":
+                              d["api"] = {k: v for k, v in ozet.items() if k != "followers"}
+                              d["api"]["tarih"] = iso(t)
+                          gecmise_yaz(d, t)
                           guncel += 1
-                          print("✓ %-28s %s" % (d["handle"], n))
+                          print("✓ %-28s %s  [%s]" % (d["handle"], n, kaynak))
                       time.sleep(0.3)
               finally:
                   liste.sort(key=lambda d: -(d["followers"] or 0))
                   yaz("data.json", liste)
                   yaz("durum.json", durum)
-              print("Bitti: %d sayfa güncellendi • bu ay kullanılan: %d/%d" % (guncel, durum["sorgu"], BUTCE))
+              print("Bitti: %d sayfa güncellendi • RapidAPI: %d/%d • Tavily: %d/%d" % (
+                  guncel, durum["rapid"], RAPID_BUTCE, durum["sorgu"], BUTCE))
 
           # ─── KEŞİF (yeni sayfa adayları) ────────────────────────────────────────────
           ILLER = ["Adana", "Adıyaman", "Afyonkarahisar", "Ağrı", "Aksaray", "Amasya", "Ankara", "Antalya", "Ardahan",
