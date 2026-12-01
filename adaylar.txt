@@ -1,0 +1,5 @@
+# Beğendiklerini guncelle.py içindeki SAYFALAR listesine yapıştır.
+# Beğenmediklerini YASAK kümesine ekle; bir daha çıkmazlar.
+
+    P("balikesir10havadurumu", "Balıkesir Hava Durumu", 6801),   # 6.8K+ followers · 1 following · 1152 posts · Balıkesir Hava Durumu 6,801 followers 1 follo
+    P("hava_bey", "HavaBey", 2105),   # 2.1K+ followers · 7 following · 59 posts · 59 posts 2,105 followers 7 following Digital cr
